@@ -1,0 +1,79 @@
+name: update
+
+# Follows n1scan's releases: every hour (and on demand) the formula is
+# regenerated from the latest release's checksums.txt, tested on macOS and
+# Linux, and committed when it changed.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 update.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - id: diff
+        run: |
+          if git diff --quiet; then echo "changed=false" >> "$GITHUB_OUTPUT"; else echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formula
+          path: Formula/n1scan.rb
+
+  test:
+    needs: update
+    if: needs.update.outputs.changed == 'true' || github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: formula
+          path: Formula
+      - name: Install from this tap
+        run: |
+          eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          # brew taps a local path by cloning it: commit the new formula
+          # locally first (never pushed from here)
+          git -c user.name=test -c user.email=test@example.com commit -qam "test" || true
+          brew tap alex00010/tap "$GITHUB_WORKSPACE"
+          brew install alex00010/tap/n1scan
+          n1scan version
+          n1scan demo --no-color | grep -q "parent proven: 12/12"
+          brew test alex00010/tap/n1scan
+
+  commit:
+    needs: [update, test]
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: formula
+          path: Formula
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/n1scan.rb
+          git commit -m "n1scan $(grep -m1 '^  version' Formula/n1scan.rb | cut -d'"' -f2)"
+          git push
